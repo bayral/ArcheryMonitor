@@ -5,13 +5,12 @@ import android.content.Context
 import android.media.MediaScannerConnection
 import android.provider.MediaStore
 import android.os.Build
-import android.graphics.Canvas
 import android.os.Environment
 import android.view.TextureView
 import androidx.camera.view.PreviewView
 import androidx.compose.animation.*
-import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -21,7 +20,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -38,7 +36,6 @@ import fr.bayral.archerymonitor.core.interfaces.Laterality
 import fr.bayral.archerymonitor.resources.R
 import fr.bayral.archerymonitor.ui.components.SkeletonOverlay
 import fr.bayral.archerymonitor.ui.theme.ArcheryMonitorTheme
-import fr.bayral.archerymonitor.core.renderer.FrameComposer
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -50,7 +47,6 @@ import androidx.compose.ui.text.style.TextOverflow
 fun MainScreen(viewModel: MainViewModel) {
     val uiState by viewModel.uiState.collectAsState()
     val lastBadge by viewModel.lastUnlockedBadge.collectAsState()
-    val replayFrame by viewModel.currentReplayFrame.collectAsState()
     val replayIndex by viewModel.replayIndex.collectAsState()
     var showTrophies by remember { mutableStateOf(false) }
 
@@ -61,70 +57,175 @@ fun MainScreen(viewModel: MainViewModel) {
     val exportSuccessMsg = stringResource(R.string.export_success_downloads)
     val exportFailedMsg = stringResource(R.string.export_failed)
     val errorReplayEmptyMsg = stringResource(R.string.error_replay_empty)
+    var showExportSpeedDialog by remember { mutableStateOf(false) }
+
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val currentAppState by rememberUpdatedState(uiState.appState)
+    var replaySurface by remember { mutableStateOf<android.view.Surface?>(null) }
+    DisposableEffect(lifecycleOwner) {
+        val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
+            if (currentAppState == AppState.REPLAY) {
+                when (event) {
+                    androidx.lifecycle.Lifecycle.Event.ON_PAUSE -> viewModel.stopCapture()
+                    androidx.lifecycle.Lifecycle.Event.ON_RESUME -> replaySurface?.let { viewModel.startReplayPlayback(it) }
+                    else -> {}
+                }
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
 
     Box(modifier = Modifier.fillMaxSize()) {
         if (uiState.appState == AppState.REPLAY) {
-            Box(modifier = Modifier.fillMaxSize().background(Color.Black), contentAlignment = Alignment.Center) {
-                replayFrame?.let {
-                    Image(
-                        bitmap = it.asImageBitmap(),
-                        contentDescription = "Replay Frame",
-                        modifier = Modifier.fillMaxSize()
-                    )
-                }
+            val frameCount = uiState.replayFrameCount
+            val speedLabel = formatReplaySpeed(uiState.replaySpeed)
+            var replayBoxSize by remember { mutableStateOf(IntSize.Zero) }
+
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color.Black)
+                    .onSizeChanged { replayBoxSize = it },
+                contentAlignment = Alignment.Center
+            ) {
+                DelayedVideoOverlay(
+                    uiState = uiState,
+                    boxSize = replayBoxSize,
+                    showVideoTexture = true,
+                    onSurfaceCreated = { surface ->
+                        replaySurface = surface
+                        viewModel.startReplayPlayback(surface)
+                    },
+                    onSurfaceDestroyed = { replaySurface = null }
+                )
 
                 // Top Controls (Exit)
                 IconButton(
                     onClick = { viewModel.exitReplayMode() },
+                    enabled = !uiState.isExporting,
                     modifier = Modifier.align(Alignment.TopStart).statusBarsPadding().padding(16.dp).background(Color.Black.copy(alpha = 0.5f), shape = MaterialTheme.shapes.medium)
                 ) {
                     Text("🔙", style = MaterialTheme.typography.headlineSmall)
                 }
 
-                // Bottom Navigation & Export
+                // Bottom Navigation, Slow-Motion Playback & Export
                 Column(
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
                         .fillMaxWidth()
+                        .navigationBarsPadding()
                         .padding(16.dp)
                         .background(Color.Black.copy(alpha = 0.6f), shape = MaterialTheme.shapes.large)
                         .padding(16.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "${(replayIndex + 1).coerceAtMost(frameCount.coerceAtLeast(1))} / $frameCount",
+                            color = Color.White,
+                            style = MaterialTheme.typography.labelLarge
+                        )
+                        Text(
+                            text = speedLabel,
+                            color = MaterialTheme.colorScheme.primary,
+                            style = MaterialTheme.typography.labelLarge
+                        )
+                    }
+
                     Slider(
                         value = replayIndex.toFloat(),
                         onValueChange = { viewModel.setReplayIndex(it.toInt()) },
-                        valueRange = 0f..(viewModel.getCacheSize() - 1).coerceAtLeast(0).toFloat(),
+                        valueRange = 0f..(frameCount - 1).coerceAtLeast(0).toFloat(),
+                        enabled = !uiState.isExporting && frameCount > 1,
                         modifier = Modifier.fillMaxWidth()
                     )
 
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        FilledTonalButton(
+                            onClick = { viewModel.toggleReplayPlayback() },
+                            enabled = frameCount > 1 && !uiState.isExporting,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text(
+                                text = if (uiState.isReplayPlaying) "⏸ ${stringResource(R.string.btn_pause)}" else "▶ ${stringResource(R.string.btn_play)}",
+                                textAlign = TextAlign.Center,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+
+                        FilledTonalButton(
+                            onClick = { viewModel.cycleReplaySpeed() },
+                            enabled = !uiState.isExporting,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text(
+                                text = speedLabel,
+                                textAlign = TextAlign.Center,
+                                maxLines = 1
+                            )
+                        }
+                    }
+
                     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly, verticalAlignment = Alignment.CenterVertically) {
-                        FilledTonalButton(onClick = { viewModel.setReplayIndex(replayIndex - 10) }) { Text("-10", textAlign = TextAlign.Center) }
-                        FilledTonalButton(onClick = { viewModel.setReplayIndex(replayIndex - 1) }) { Text("-1", textAlign = TextAlign.Center) }
-                        FilledTonalButton(onClick = { viewModel.setReplayIndex(replayIndex + 1) }) { Text("+1", textAlign = TextAlign.Center) }
-                        FilledTonalButton(onClick = { viewModel.setReplayIndex(replayIndex + 10) }) { Text("+10", textAlign = TextAlign.Center) }
+                        FilledTonalButton(onClick = { viewModel.setReplayIndex(replayIndex - 10) }, enabled = !uiState.isExporting) { Text("-10", textAlign = TextAlign.Center) }
+                        FilledTonalButton(onClick = { viewModel.setReplayIndex(replayIndex - 1) }, enabled = !uiState.isExporting) { Text("-1", textAlign = TextAlign.Center) }
+                        FilledTonalButton(onClick = { viewModel.setReplayIndex(replayIndex + 1) }, enabled = !uiState.isExporting) { Text("+1", textAlign = TextAlign.Center) }
+                        FilledTonalButton(onClick = { viewModel.setReplayIndex(replayIndex + 10) }, enabled = !uiState.isExporting) { Text("+10", textAlign = TextAlign.Center) }
                     }
 
                     Button(
                         onClick = {
-                            val tempFile = File(context.cacheDir, "temp_replay.mp4")
-                            viewModel.exportReplay(tempFile) { success ->
-                                scope.launch {
-                                    val savedToPublic = saveVideoToPublicDownloads(context, tempFile)
-                                    snackbarHostState.showSnackbar(
-                                        if (success && savedToPublic) exportSuccessMsg
-                                        else exportFailedMsg
-                                    )
-                                }
-                            }
+                            viewModel.pauseReplayPlayback()
+                            showExportSpeedDialog = true
                         },
+                        enabled = !uiState.isExporting && frameCount > 0,
                         modifier = Modifier.fillMaxWidth(),
                         colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.secondary)
                     ) {
-                        Text(stringResource(R.string.btn_export), textAlign = TextAlign.Center)
+                        if (uiState.isExporting) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(18.dp),
+                                strokeWidth = 2.dp,
+                                color = MaterialTheme.colorScheme.onSecondary
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            Text(stringResource(R.string.export_in_progress), textAlign = TextAlign.Center)
+                        } else {
+                            Text(stringResource(R.string.btn_export), textAlign = TextAlign.Center)
+                        }
                     }
                 }
+            }
+
+            if (showExportSpeedDialog) {
+                ExportSpeedDialog(
+                    initialSpeed = uiState.replaySpeed,
+                    onDismiss = { showExportSpeedDialog = false },
+                    onConfirm = { chosenSpeed ->
+                        showExportSpeedDialog = false
+                        val tempFile = File(context.cacheDir, "temp_replay.mp4")
+                        viewModel.exportReplay(tempFile, speed = chosenSpeed) { success ->
+                            scope.launch {
+                                val savedToPublic = if (success) saveVideoToPublicDownloads(context, tempFile) else false
+                                snackbarHostState.showSnackbar(
+                                    if (success && savedToPublic) exportSuccessMsg
+                                    else exportFailedMsg
+                                )
+                            }
+                        }
+                    }
+                )
             }
         } else {
             MainScreenContent(
@@ -263,8 +364,6 @@ fun MainScreenContent(
 ) {
     val lifecycleOwner = LocalLifecycleOwner.current
     var surfaceProvider by remember { mutableStateOf<androidx.camera.core.Preview.SurfaceProvider?>(null) }
-    var textureViewRef by remember { mutableStateOf<TextureView?>(null) }
-    val frameComposer = remember { FrameComposer() }
 
     DisposableEffect(lifecycleOwner, surfaceProvider) {
         val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
@@ -284,7 +383,6 @@ fun MainScreenContent(
 
     Box(modifier = Modifier.fillMaxSize().background(Color.Black)) {
         var boxSize by remember { mutableStateOf(IntSize.Zero) }
-        val density = LocalDensity.current
 
         // Camera Preview
         AndroidView(
@@ -298,95 +396,14 @@ fun MainScreenContent(
             modifier = Modifier.fillMaxSize().onSizeChanged { boxSize = it }
         )
 
-        // Delayed Playback or Calibration Overlay
+        // Delayed Playback or Calibration Overlay (Zero-Copy hardware TextureView + SkeletonOverlay)
         if ((uiState.appState != AppState.IDLE && uiState.delaySeconds > 0) || uiState.isCalibrationMode) {
-            Box(modifier = Modifier.fillMaxSize().clipToBounds(), contentAlignment = Alignment.Center) {
-                if (uiState.appState != AppState.IDLE) {
-                    val isPortrait = (uiState.videoRotation == 90 || uiState.videoRotation == 270)
-                    val contentW = if (isPortrait) uiState.videoHeight else uiState.videoWidth
-                    val contentH = if (isPortrait) uiState.videoWidth else uiState.videoHeight
-
-                    val modifier = if (boxSize != IntSize.Zero && contentW > 0 && contentH > 0) {
-                        val scale = maxOf(boxSize.width.toFloat() / contentW, boxSize.height.toFloat() / contentH)
-                        Modifier.requiredSize(width = with(density) { (contentW * scale).toDp() }, height = with(density) { (contentH * scale).toDp() })
-                    } else {
-                        Modifier.fillMaxSize()
-                    }
-
-                    AndroidView(
-                        factory = { context ->
-                            TextureView(context).apply {
-                                textureViewRef = this
-                                surfaceTextureListener = object : TextureView.SurfaceTextureListener {
-                                    override fun onSurfaceTextureAvailable(st: android.graphics.SurfaceTexture, w: Int, h: Int) { onSurfaceCreated(android.view.Surface(st)) }
-                                    override fun onSurfaceTextureSizeChanged(st: android.graphics.SurfaceTexture, w: Int, h: Int) {}
-                                    override fun onSurfaceTextureDestroyed(st: android.graphics.SurfaceTexture): Boolean = true
-                                    override fun onSurfaceTextureUpdated(st: android.graphics.SurfaceTexture) {}
-                                }
-                            }
-                        },
-                        modifier = modifier
-                    )
-                }
-
-                if (boxSize != IntSize.Zero) {
-                    val matrix = remember(uiState.videoWidth, uiState.videoHeight, uiState.videoRotation, uiState.useFrontCamera, boxSize) {
-                        fr.bayral.archerymonitor.core.utils.MatrixUtils.getTransformationMatrix(
-                            srcWidth = uiState.videoWidth, srcHeight = uiState.videoHeight,
-                            viewWidth = boxSize.width, viewHeight = boxSize.height,
-                            rotationDegrees = uiState.videoRotation, isMirrored = uiState.useFrontCamera
-                        )
-                    }
-
-                    val pose = uiState.currentPose
-                    val analysis = uiState.analysisResult
-
-                    SkeletonOverlay(
-                        poseResult = pose,
-                        analysisResult = analysis,
-                        transformationMatrix = matrix,
-                        isCalibrationMode = uiState.isCalibrationMode,
-                        calibrationText = stringResource(R.string.label_calibration_guide),
-                        laterality = uiState.archerySettings.laterality,
-                        modifier = Modifier.fillMaxSize()
-                    )
-
-
-                    // ROBUST CAPTURE LOGIC (TextureView based)
-                    if (uiState.appState == AppState.RECORDING) {
-                        val currentTextureView = textureViewRef
-                        if (currentTextureView != null) {
-                            SideEffect {
-                                // Important: capture with correct aspect ratio
-                                val isPortrait = (uiState.videoRotation == 90 || uiState.videoRotation == 270)
-                                val videoW = if (isPortrait) uiState.videoHeight else uiState.videoWidth
-                                val videoH = if (isPortrait) uiState.videoWidth else uiState.videoHeight
-
-                                // We use native video resolution for cache to ensure perfect ratio
-                                val bitmap = viewModel.getReusableBitmap(videoW, videoH)
-                                try {
-                                    currentTextureView.getBitmap(bitmap)
-
-                                    if (uiState.isAiEnabled) {
-                                        val canvas = Canvas(bitmap)
-                                        // Since we capture at video resolution, we need a matrix
-                                        // that maps normalized landmarks to this specific bitmap size
-                                        val captureMatrix = fr.bayral.archerymonitor.core.utils.MatrixUtils.getTransformationMatrix(
-                                            srcWidth = uiState.videoWidth, srcHeight = uiState.videoHeight,
-                                            viewWidth = videoW, viewHeight = videoH,
-                                            rotationDegrees = uiState.videoRotation, isMirrored = uiState.useFrontCamera
-                                        )
-                                        frameComposer.compose(canvas, pose, analysis, captureMatrix, false, null)
-                                    }
-                                    viewModel.recordFrameToCache(bitmap)
-                                } catch (e: Exception) {
-                                    android.util.Log.e("MainScreen", "Capture failed", e)
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+            DelayedVideoOverlay(
+                uiState = uiState,
+                boxSize = boxSize,
+                showVideoTexture = uiState.appState != AppState.IDLE,
+                onSurfaceCreated = onSurfaceCreated
+            )
         }
 
         // Status Indicators
@@ -554,4 +571,132 @@ suspend fun saveVideoToPublicDownloads(context: Context, sourceFile: File): Bool
             false
         }
     } ?: false
+}
+
+@Composable
+private fun DelayedVideoOverlay(
+    uiState: MainUiState,
+    boxSize: IntSize,
+    showVideoTexture: Boolean,
+    onSurfaceCreated: (android.view.Surface) -> Unit,
+    onSurfaceDestroyed: () -> Unit = {}
+) {
+    val density = LocalDensity.current
+
+    Box(modifier = Modifier.fillMaxSize().clipToBounds(), contentAlignment = Alignment.Center) {
+        if (showVideoTexture) {
+            val isPortrait = (uiState.videoRotation == 90 || uiState.videoRotation == 270)
+            val contentW = if (isPortrait) uiState.videoHeight else uiState.videoWidth
+            val contentH = if (isPortrait) uiState.videoWidth else uiState.videoHeight
+
+            val modifier = if (boxSize != IntSize.Zero && contentW > 0 && contentH > 0) {
+                val scale = maxOf(boxSize.width.toFloat() / contentW, boxSize.height.toFloat() / contentH)
+                Modifier.requiredSize(
+                    width = with(density) { (contentW * scale).toDp() },
+                    height = with(density) { (contentH * scale).toDp() }
+                )
+            } else {
+                Modifier.fillMaxSize()
+            }
+
+            AndroidView(
+                factory = { context ->
+                    TextureView(context).apply {
+                        surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+                            override fun onSurfaceTextureAvailable(st: android.graphics.SurfaceTexture, w: Int, h: Int) {
+                                onSurfaceCreated(android.view.Surface(st))
+                            }
+                            override fun onSurfaceTextureSizeChanged(st: android.graphics.SurfaceTexture, w: Int, h: Int) {}
+                            override fun onSurfaceTextureDestroyed(st: android.graphics.SurfaceTexture): Boolean {
+                                onSurfaceDestroyed()
+                                return true
+                            }
+                            override fun onSurfaceTextureUpdated(st: android.graphics.SurfaceTexture) {}
+                        }
+                    }
+                },
+                modifier = modifier
+            )
+        }
+
+        if (boxSize != IntSize.Zero) {
+            val matrix = remember(uiState.videoWidth, uiState.videoHeight, uiState.videoRotation, uiState.useFrontCamera, boxSize) {
+                fr.bayral.archerymonitor.core.utils.MatrixUtils.getTransformationMatrix(
+                    srcWidth = uiState.videoWidth,
+                    srcHeight = uiState.videoHeight,
+                    viewWidth = boxSize.width,
+                    viewHeight = boxSize.height,
+                    rotationDegrees = uiState.videoRotation,
+                    isMirrored = uiState.useFrontCamera
+                )
+            }
+
+            SkeletonOverlay(
+                poseResult = uiState.currentPose,
+                analysisResult = uiState.analysisResult,
+                transformationMatrix = matrix,
+                isCalibrationMode = uiState.isCalibrationMode,
+                calibrationText = stringResource(R.string.label_calibration_guide),
+                laterality = uiState.archerySettings.laterality,
+                modifier = Modifier.fillMaxSize()
+            )
+        }
+    }
+}
+
+private fun formatReplaySpeed(speed: Float): String {
+    return when (speed) {
+        0.5f -> "0.5x"
+        0.25f -> "0.25x"
+        else -> "1x"
+    }
+}
+
+@Composable
+private fun ExportSpeedDialog(
+    initialSpeed: Float,
+    onDismiss: () -> Unit,
+    onConfirm: (Float) -> Unit
+) {
+    val speedOptions = listOf(
+        1f to stringResource(R.string.speed_1x),
+        0.5f to stringResource(R.string.speed_0_5x),
+        0.25f to stringResource(R.string.speed_0_25x)
+    )
+    var selectedSpeed by remember(initialSpeed) { mutableStateOf(initialSpeed) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(stringResource(R.string.dialog_export_speed_title)) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                speedOptions.forEach { (speed, label) ->
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { selectedSpeed = speed }
+                            .padding(vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        RadioButton(
+                            selected = selectedSpeed == speed,
+                            onClick = { selectedSpeed = speed }
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text(label, style = MaterialTheme.typography.bodyLarge)
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Button(onClick = { onConfirm(selectedSpeed) }) {
+                Text(stringResource(R.string.btn_export))
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text(stringResource(R.string.btn_cancel))
+            }
+        }
+    )
 }

@@ -1,15 +1,14 @@
 package fr.bayral.archerymonitor.ui
 
-import android.graphics.Bitmap
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import dagger.hilt.android.lifecycle.HiltViewModel
 import fr.bayral.archerymonitor.core.interfaces.*
+import fr.bayral.archerymonitor.core.renderer.VideoExporter
+import fr.bayral.archerymonitor.core.utils.MatrixUtils
 import fr.bayral.archerymonitor.core.utils.OrientationMonitor
 import fr.bayral.archerymonitor.core.utils.PostureModuleFactory
 import fr.bayral.archerymonitor.core.utils.SettingsManager
-import fr.bayral.archerymonitor.core.renderer.VisualCache
-import fr.bayral.archerymonitor.core.renderer.VideoExporter
 import fr.bayral.archerymonitor.feature_camera.H264Decoder
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
@@ -25,11 +24,11 @@ class MainViewModel @Inject constructor(
     private val cameraProvider: ICameraProvider,
     private val poseAnalyzer: IPoseAnalyzer,
     private val syncEngine: ISyncEngine,
+    private val bufferManager: IBufferManager,
     private val settingsManager: SettingsManager,
     private val decoder: H264Decoder,
     private val moduleFactory: PostureModuleFactory,
     orientationMonitor: OrientationMonitor,
-    private val visualCache: VisualCache,
     private val videoExporter: VideoExporter
 ) : ViewModel() {
 
@@ -51,23 +50,25 @@ class MainViewModel @Inject constructor(
             surfaceProvider = surfaceProvider,
             onResolutionChanged = { w, h, rot ->
                 _uiState.value = _uiState.value.copy(
-                    videoWidth = w, 
+                    videoWidth = w,
                     videoHeight = h,
                     videoRotation = rot
                 )
-                if (_uiState.value.appState != AppState.IDLE) {
+                if (_uiState.value.appState == AppState.RECORDING || _uiState.value.appState == AppState.BUFFERING) {
                     currentSurface?.let { startDelayedPlayback(it) }
                 }
             },
             lowResAnalysis = { image, timestamp ->
-                if (_uiState.value.isAiEnabled && _uiState.value.appState != AppState.IDLE) {
+                if (_uiState.value.isAiEnabled &&
+                    (_uiState.value.appState == AppState.RECORDING || _uiState.value.appState == AppState.BUFFERING)
+                ) {
                     poseAnalyzer.analyze(image, timestamp)
                 }
             },
             useFrontCamera = _uiState.value.useFrontCamera
         )
 
-        if (_uiState.value.appState != AppState.IDLE) {
+        if (_uiState.value.appState == AppState.RECORDING || _uiState.value.appState == AppState.BUFFERING) {
             currentSurface?.let { startDelayedPlayback(it) }
         }
     }
@@ -82,6 +83,8 @@ class MainViewModel @Inject constructor(
             bufferingJob?.cancel()
             decoder.stop()
             cameraProvider.setRecording(false)
+            replayPackets = emptyList()
+            replayCodecConfig = null
             AppState.IDLE
         } else {
             cameraProvider.prepareRecording()
@@ -90,6 +93,8 @@ class MainViewModel @Inject constructor(
         }
         _uiState.value = _uiState.value.copy(
             appState = newState,
+            isReplayPlaying = false,
+            replayFrameCount = 0,
             currentPose = null,
             analysisResult = null
         )
@@ -137,7 +142,7 @@ class MainViewModel @Inject constructor(
     fun setLaterality(laterality: Laterality) {
         val newSettings = _uiState.value.archerySettings.copy(laterality = laterality)
         settingsManager.laterality = laterality
-        
+
         val compatibleModules = moduleFactory.getCompatibleModules(newSettings)
         val currentModule = _uiState.value.selectedModule
         val newSelected = if (compatibleModules.contains(currentModule)) currentModule else compatibleModules.firstOrNull()
@@ -189,55 +194,151 @@ class MainViewModel @Inject constructor(
     }
 
     fun enterReplayMode(): Boolean {
-        if (visualCache.size > 0) {
-            _uiState.update { it.copy(appState = AppState.REPLAY) }
-            _replayIndex.value = (visualCache.size - 1).coerceAtLeast(0)
-            return true
+        if (bufferManager.getReplayPackets().isEmpty()) return false
+
+        bufferingJob?.cancel()
+        decoder.stop()
+        cameraProvider.setRecording(false)
+        currentSurface = null
+
+        val packets = bufferManager.getReplayPackets()
+        if (packets.isEmpty()) {
+            cameraProvider.prepareRecording()
+            cameraProvider.setRecording(true)
+            _uiState.update { it.copy(appState = AppState.BUFFERING) }
+            return false
         }
-        return false
+
+        replayPackets = packets
+        replayCodecConfig = bufferManager.getCodecConfigPacket()
+        _uiState.update {
+            it.copy(
+                appState = AppState.REPLAY,
+                replayFrameCount = packets.size,
+                isReplayPlaying = true,
+                currentPose = null,
+                analysisResult = null
+            )
+        }
+        return true
+    }
+
+    fun startReplayPlayback(surface: android.view.Surface) {
+        if (_uiState.value.appState != AppState.REPLAY || replayPackets.isEmpty()) return
+
+        val isPortrait = (_uiState.value.videoRotation == 90) || (_uiState.value.videoRotation == 270)
+        val decodeW = if (isPortrait) _uiState.value.videoHeight else _uiState.value.videoWidth
+        val decodeH = if (isPortrait) _uiState.value.videoWidth else _uiState.value.videoHeight
+
+        decoder.startReplay(
+            surface = surface,
+            width = decodeW,
+            height = decodeH,
+            packets = replayPackets,
+            codecConfig = replayCodecConfig,
+            initialIndex = decoder.replayIndex.value,
+            startPlaying = true,
+            initialSpeed = _uiState.value.replaySpeed
+        )
     }
 
     fun exitReplayMode() {
-        _uiState.update { it.copy(appState = AppState.RECORDING) }
-        visualCache.clear()
+        if (_uiState.value.isExporting) return
+
+        decoder.stop()
+        replayPackets = emptyList()
+        replayCodecConfig = null
+        syncEngine.clear()
+        cameraProvider.prepareRecording()
+        cameraProvider.setRecording(true)
+
+        _uiState.update {
+            it.copy(
+                appState = AppState.BUFFERING,
+                isReplayPlaying = false,
+                replayFrameCount = 0,
+                currentPose = null,
+                analysisResult = null
+            )
+        }
     }
 
-    fun exportReplay(outputFile: java.io.File, onComplete: (Boolean) -> Unit) {
-        viewModelScope.launch {
-            val bitmaps = mutableListOf<Bitmap>()
-            for (i in 0 until visualCache.size) {
-                visualCache.getFrameAt(i)?.let { bitmaps.add(it) }
-            }
-            
-            if (bitmaps.isEmpty()) {
-                onComplete(false)
-                return@launch
-            }
+    fun toggleReplayPlayback() {
+        if (_uiState.value.appState != AppState.REPLAY) return
+        decoder.toggleReplayPlayback()
+    }
 
-            val success = videoExporter.export(
-                bitmaps = bitmaps,
-                outputFile = outputFile,
-                width = bitmaps[0].width,
-                height = bitmaps[0].height
+    fun pauseReplayPlayback() {
+        decoder.pauseReplayPlayback()
+    }
+
+    fun cycleReplaySpeed() {
+        decoder.cycleReplaySpeed()
+    }
+
+    fun setReplayIndex(index: Int, pausePlayback: Boolean = true) {
+        if (_uiState.value.appState != AppState.REPLAY) return
+        decoder.seekReplayTo(index, pausePlayback)
+    }
+
+    fun exportReplay(
+        outputFile: java.io.File,
+        speed: Float = _uiState.value.replaySpeed,
+        onComplete: (Boolean) -> Unit
+    ) {
+        if (_uiState.value.isExporting || replayPackets.isEmpty()) {
+            onComplete(false)
+            return
+        }
+        decoder.pauseReplayPlayback()
+
+        val state = _uiState.value
+        val isPortrait = (state.videoRotation == 90) || (state.videoRotation == 270)
+        val outW = if (isPortrait) state.videoHeight else state.videoWidth
+        val outH = if (isPortrait) state.videoWidth else state.videoHeight
+
+        val matrix = if (state.isAiEnabled) {
+            MatrixUtils.getTransformationMatrix(
+                srcWidth = state.videoWidth,
+                srcHeight = state.videoHeight,
+                viewWidth = outW,
+                viewHeight = outH,
+                rotationDegrees = state.videoRotation,
+                isMirrored = state.useFrontCamera
             )
+        } else {
+            null
+        }
+
+        val overlayProvider: ((Long) -> Pair<PoseResult?, AnalysisResult?>)? = if (state.isAiEnabled) {
+            { ptsUs ->
+                val pose = syncEngine.getSyncPose(ptsUs)
+                val analysis = pose?.let { state.selectedModule?.analyze(it, state.archerySettings) }
+                pose to analysis
+            }
+        } else {
+            null
+        }
+
+        _uiState.update { it.copy(isExporting = true) }
+        viewModelScope.launch {
+            val success = try {
+                videoExporter.exportFromPackets(
+                    packets = replayPackets,
+                    codecConfig = replayCodecConfig,
+                    outputFile = outputFile,
+                    width = outW,
+                    height = outH,
+                    speed = speed,
+                    overlayProvider = overlayProvider,
+                    transformationMatrix = matrix,
+                    laterality = state.archerySettings.laterality
+                )
+            } finally {
+                _uiState.update { it.copy(isExporting = false) }
+            }
             onComplete(success)
         }
-    }
-
-    fun recordFrameToCache(bitmap: Bitmap) {
-        if (_uiState.value.appState == AppState.RECORDING) {
-            visualCache.addFrame(bitmap)
-        }
-    }
-
-    fun getReusableBitmap(width: Int, height: Int): Bitmap {
-        return visualCache.getReusableBitmap(width, height)
-    }
-
-    fun getCacheSize(): Int = visualCache.size
-
-    fun setReplayIndex(index: Int) {
-        _replayIndex.value = index.coerceIn(0, (visualCache.size - 1).coerceAtLeast(0))
     }
 
     private val _uiState = MutableStateFlow(
@@ -258,12 +359,7 @@ class MainViewModel @Inject constructor(
     )
     val uiState: StateFlow<MainUiState> = _uiState.asStateFlow()
 
-    private val _replayIndex = MutableStateFlow(0)
-    val replayIndex: StateFlow<Int> = _replayIndex.asStateFlow()
-
-    val currentReplayFrame: StateFlow<Bitmap?> = _replayIndex
-        .map { index -> visualCache.getFrameAt(index) }
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), null)
+    val replayIndex: StateFlow<Int> = decoder.replayIndex
 
     private val badgeDefinitions = listOf(
         Badge("PERFECT_1S", fr.bayral.archerymonitor.resources.R.string.badge_perfect_1s, 0.95f, 1),
@@ -297,25 +393,43 @@ class MainViewModel @Inject constructor(
             }
             .launchIn(viewModelScope)
 
+        decoder.isReplayPlaying
+            .onEach { playing ->
+                _uiState.update { it.copy(isReplayPlaying = playing) }
+            }
+            .launchIn(viewModelScope)
+
+        decoder.replaySpeed
+            .onEach { speed ->
+                _uiState.update { it.copy(replaySpeed = speed) }
+            }
+            .launchIn(viewModelScope)
+
         decoder.currentPlaybackTimestamp
             .onEach { pts ->
-                if (_uiState.value.isAiEnabled && _uiState.value.appState == AppState.RECORDING) {
+                val state = _uiState.value
+                val isSyncActive = state.isAiEnabled &&
+                    (state.appState == AppState.RECORDING || state.appState == AppState.REPLAY)
+
+                if (isSyncActive) {
                     val syncedPose = syncEngine.getSyncPose(pts)
                     var analysisResult: AnalysisResult? = null
-                    
+
                     if (syncedPose != null) {
-                        analysisResult = _uiState.value.selectedModule?.analyze(
+                        analysisResult = state.selectedModule?.analyze(
                             syncedPose,
-                            _uiState.value.archerySettings
+                            state.archerySettings
                         )
-                        updateBadgeProgress(analysisResult?.score ?: 0f)
+                        if (state.appState == AppState.RECORDING) {
+                            updateBadgeProgress(analysisResult?.score ?: 0f)
+                        }
                     }
 
                     _uiState.value = _uiState.value.copy(
                         currentPose = syncedPose,
                         analysisResult = analysisResult
                     )
-                } else if (!_uiState.value.isAiEnabled && _uiState.value.currentPose != null) {
+                } else if (!state.isAiEnabled && state.currentPose != null) {
                     _uiState.value = _uiState.value.copy(currentPose = null, analysisResult = null)
                 }
             }
@@ -330,7 +444,7 @@ class MainViewModel @Inject constructor(
             if (currentScore >= badge.minScore) {
                 val startTime = badgeProgress[badge.id] ?: now
                 badgeProgress[badge.id] = startTime
-                
+
                 val durationMs = now - startTime
                 if (durationMs >= badge.durationSeconds * 1000) {
                     settingsManager.unlockBadge(badge.id)
@@ -348,11 +462,12 @@ class MainViewModel @Inject constructor(
 
     private var currentSurface: android.view.Surface? = null
     private var bufferingJob: Job? = null
-    
+    private var replayPackets: List<EncodedPacket> = emptyList()
+    private var replayCodecConfig: EncodedPacket? = null
+
     override fun onCleared() {
         super.onCleared()
         stopCapture()
-        visualCache.clear()
     }
 }
 
@@ -368,5 +483,9 @@ data class MainUiState(
     val videoHeight: Int = 720,
     val videoRotation: Int = 0,
     val isCalibrationMode: Boolean = false,
-    val archerySettings: ArcherySettings = ArcherySettings()
+    val archerySettings: ArcherySettings = ArcherySettings(),
+    val isReplayPlaying: Boolean = false,
+    val replaySpeed: Float = 1f,
+    val replayFrameCount: Int = 0,
+    val isExporting: Boolean = false
 )

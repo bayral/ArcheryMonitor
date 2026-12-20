@@ -29,4 +29,12 @@
     <string name="export_success_downloads">Video saved to Movies</string>
     <string name="label_calibration_guide">CALIBRATION: Center archer on vertical line</string>
     <string name="error_replay_empty">No frames recorded yet</string>
+    <string name="btn_play">Play</string>
+    <string name="btn_pause">Pause</string>
+    <string name="btn_cancel">Cancel</string>
+    <string name="dialog_export_speed_title">Export speed</string>
+    <string name="speed_1x">1x (Normal)</string>
+    <string name="speed_0_5x">0.5x (Slow motion)</string>
+    <string name="speed_0_25x">0.25x (Super slow motion)</string>
+    <string name="export_in_progress">Exporting…</string>
 </resources>

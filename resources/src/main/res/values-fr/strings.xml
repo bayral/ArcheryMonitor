@@ -29,4 +29,12 @@
     <string name="export_success_downloads">Vidéo enregistrée dans Vidéos (Movies)</string>
     <string name="label_calibration_guide">CALIBRAGE : Centrer l\'archer sur la ligne verticale</string>
     <string name="error_replay_empty">Aucune image enregistrée pour le moment</string>
+    <string name="btn_play">Lire</string>
+    <string name="btn_pause">Pause</string>
+    <string name="btn_cancel">Annuler</string>
+    <string name="dialog_export_speed_title">Vitesse d\'export</string>
+    <string name="speed_1x">1x (Normal)</string>
+    <string name="speed_0_5x">0.5x (Ralenti)</string>
+    <string name="speed_0_25x">0.25x (Super ralenti)</string>
+    <string name="export_in_progress">Export en cours…</string>
 </resources>

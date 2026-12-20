@@ -42,6 +42,11 @@ class CircularBufferManager @Inject constructor(
     /** Metadata list for every packet currently stored in the buffer. */
     private val packets = mutableListOf<PacketMeta>()
 
+    /** Cached H.264 codec config (SPS/PPS) so it survives circular wrap-around. */
+    private var codecConfigBytes: ByteArray? = null
+    private var codecConfigTimestampUs: Long = 0L
+    private var codecConfigFlags: Int = MediaCodec.BUFFER_FLAG_CODEC_CONFIG
+
     init {
         setupBuffer()
     }
@@ -85,7 +90,15 @@ class CircularBufferManager @Inject constructor(
 
             data.position(info.offset)
             data.limit(info.offset + info.size)
-            
+
+            if ((info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0 && info.size > 0) {
+                val copy = ByteArray(info.size)
+                data.duplicate().get(copy)
+                codecConfigBytes = copy
+                codecConfigTimestampUs = info.presentationTimeUs
+                codecConfigFlags = info.flags
+            }
+
             // Direct memory copy to mmap space
             buffer.put(data)
 
@@ -155,6 +168,64 @@ class CircularBufferManager @Inject constructor(
     override fun getLatestTimestamp(): Long {
         return synchronized(this) {
             packets.lastOrNull()?.presentationTimeUs ?: 0L
+        }
+    }
+
+    override fun getCodecConfigPacket(): EncodedPacket? {
+        return synchronized(this) {
+            val bytes = codecConfigBytes ?: return@synchronized null
+            val info = MediaCodec.BufferInfo().apply {
+                set(0, bytes.size, codecConfigTimestampUs, codecConfigFlags)
+            }
+            EncodedPacket(
+                data = ByteBuffer.wrap(bytes),
+                info = info,
+                isKeyFrame = false
+            )
+        }
+    }
+
+    override fun getReplayPackets(maxDurationUs: Long): List<EncodedPacket> {
+        return synchronized(this) {
+            val mb = mappedBuffer ?: return@synchronized emptyList()
+            val mediaPackets = packets.filter { (it.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0 }
+            if (mediaPackets.isEmpty()) return@synchronized emptyList()
+
+            val latestPts = mediaPackets.last().presentationTimeUs
+            val minPts = latestPts - maxDurationUs
+
+            var startIdx = mediaPackets.indexOfFirst {
+                it.presentationTimeUs >= minPts && (it.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0
+            }
+            if (startIdx == -1) {
+                startIdx = mediaPackets.indexOfFirst { (it.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0 }
+            }
+            if (startIdx == -1) return@synchronized emptyList()
+
+            val currentPos = mb.position()
+            val result = ArrayList<EncodedPacket>(mediaPackets.size - startIdx)
+            try {
+                for (i in startIdx until mediaPackets.size) {
+                    val meta = mediaPackets[i]
+                    mb.position(meta.offset)
+                    val slice = mb.slice()
+                    slice.limit(meta.size)
+
+                    val info = MediaCodec.BufferInfo().apply {
+                        set(0, meta.size, meta.presentationTimeUs, meta.flags)
+                    }
+                    result.add(
+                        EncodedPacket(
+                            data = slice,
+                            info = info,
+                            isKeyFrame = (meta.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0
+                        )
+                    )
+                }
+            } finally {
+                mb.position(currentPos)
+            }
+            result
         }
     }
 

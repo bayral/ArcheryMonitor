@@ -71,6 +71,17 @@ interface IBufferManager {
     fun getLatestTimestamp(): Long
 
     /**
+     * Returns the latest H.264 codec configuration packet (SPS/PPS), if captured.
+     */
+    fun getCodecConfigPacket(): EncodedPacket?
+
+    /**
+     * Returns a chronological list of packets covering up to [maxDurationUs] ending at the latest packet,
+     * guaranteed to start on a keyframe for artifact-free decoding.
+     */
+    fun getReplayPackets(maxDurationUs: Long = 30_000_000L): List<EncodedPacket>
+
+    /**
      * Releases any resources held by the buffer manager.
      */
     fun release()

@@ -7,8 +7,6 @@ import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.SideEffect
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalView
 import androidx.core.view.WindowCompat
 
@@ -34,8 +32,6 @@ fun ArcheryMonitorTheme(
     if (!view.isInEditMode) {
         SideEffect {
             val window = (view.context as Activity).window
-            // Use transparent status bar so camera preview is visible behind it
-            window.statusBarColor = Color.Transparent.toArgb()
             // In a camera app with black background, we usually want light icons
             WindowCompat.getInsetsController(window, view).isAppearanceLightStatusBars = false
         }

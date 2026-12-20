@@ -20,6 +20,7 @@
 - **Layout Deformation:** Forced `FILL_CENTER` layout to prevent squashing on ultra-wide screens.
 - **Temporal Sync:** 1s jitter threshold + history purge on toggle to avoid AI ghosting.
 - **Lifecycle Management:** Explicit teardown on `ON_PAUSE` is required for Surface stability.
+- **Zero-Copy Replay & Export:** Replay runs directly on hardware `H264Decoder` from the `mmap` buffer (no `TextureView.getBitmap()` on the UI thread). MP4 export uses `ByteBuffer` YUV420 input with explicit PTS so hardware encoders respect `1x` / `0.5x` / `0.25x` speeds.
 
 ## Critical Constraints
 - **Remote:** Handle `KEYCODE_VOLUME_UP` as the trigger.

@@ -4,11 +4,11 @@
     
     <!-- Couleurs pour l'icône de la cible -->
     <color name="target_white_opaque">#FFFFFFFF</color>
-    <color name="target_white">#FFFFFF</color>
-    <color name="target_black">#2D2D2D</color>
-    <color name="target_blue">#5C9CE6</color>
-    <color name="target_red">#E85A4F</color>
-    <color name="target_yellow">#F2C14E</color>
+    <color name="target_white">#FFFFFFFF</color>
+    <color name="target_black">#FF2D2D2D</color>
+    <color name="target_blue">#FF5C9CE6</color>
+    <color name="target_red">#FFE85A4F</color>
+    <color name="target_yellow">#FFF2C14E</color>
     <color name="target_divider">#40000000</color>
     <color name="target_divider_white">#40FFFFFF</color>
 </resources>

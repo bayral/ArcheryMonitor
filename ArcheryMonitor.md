@@ -46,7 +46,7 @@ To enhance the archer's workflow, the application supports Bluetooth camera remo
 ---
 
 ## 🏹 3. Enhanced Features
-- **Replay Navigation:** WYSIWYG playback from `VisualCache` with frame stepping (-10, -1, +1, +10) and direct export to `Movies` directory via MediaStore.
+- **Replay Navigation & Slow-Motion:** Zero-copy hardware H.264 playback directly from `CircularBufferManager` (`mmap`) with automatic looped playback (**1x**, **0.5x**, **0.25x**), Play/Pause, keyframe-based seeking (`Slider`, `-10`, `-1`, `+1`, `+10`), and offline MP4 export to `Movies` via MediaStore with selectable export speed (`1x`, `0.5x`, `0.25x`) using deterministic ByteBuffer YUV420 timestamps.
 - **Dynamic Calibration:** Integrated archer silhouette guide that adjusts dynamically based on the archer's configured **laterality** (Right/Left-handed).
 - **UI/UX Polish:** Centered button labels ("START", "REPLAY", "Cam. selfie", etc.) optimized for portrait layout, with support for different locales (EN, FR, IT).
 - **Export Robustness:** Use of `MediaScannerConnection` to guarantee immediate visibility of exported videos in system galleries.
